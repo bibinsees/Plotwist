@@ -16,7 +16,7 @@
         <span class="prototype-pill">PROTOTYPE</span>
       </a>
       <div class="top-actions">
-        <span class="autosave"><span></span> Saved locally</span>
+        <span class="autosave" id="saveStatus" data-state="idle" role="status"><span></span> <b id="saveStatusText">Autosave on</b></span>
         <button class="button ghost small" id="newProjectButton">New project</button>
         <button class="avatar" aria-label="Account">JD</button>
       </div>
@@ -100,7 +100,7 @@
               <div class="frame-tools">
                 <button id="previousFrame" title="Previous frame">− 1 frame</button>
                 <button id="nextFrame" title="Next frame">+ 1 frame</button>
-                <span>30 fps</span>
+                <span id="fpsLabel">— fps</span>
               </div>
             </div>
             <div class="timeline disabled" id="timeline">

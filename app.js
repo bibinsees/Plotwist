@@ -11,15 +11,28 @@ const durationSelect = $("#durationSelect");
 const qualitySelect = $("#qualitySelect");
 const generateButton = $("#generateButton");
 
+const WALLET_KEY = "plottwist.wallet";
+
+function loadWallet() {
+  try {
+    const saved = Number(localStorage.getItem(WALLET_KEY));
+    return Number.isFinite(saved) && saved > 0 ? Math.round(saved * 100) / 100 : 0;
+  } catch {
+    return 0;
+  }
+}
+
 const state = {
   file: null,
   sourceUrl: null,
   duration: 0,
   width: 0,
   height: 0,
+  fps: 30,
+  fpsDetected: false,
   insertionTime: null,
   referenceFrame: null,
-  balance: 0,
+  balance: loadWallet(),
   attempts: [],
   currentAttemptId: null,
   selectedAttemptId: null,
@@ -28,8 +41,147 @@ const state = {
   proofBlob: null,
   selected: false,
   generating: false,
+  generationToken: null,
+  exportToken: null,
   paymentAction: "generate",
+  epoch: 0,
+  restoring: false,
 };
+
+// --- Local autosave ---------------------------------------------------------
+// The wallet lives in localStorage. The project (source video, placement,
+// prompt and every generated attempt) lives in IndexedDB so that a refresh
+// reopens it. The header indicator reports what actually happened.
+const saveStatus = $("#saveStatus");
+let storePromise = null;
+let saveChain = Promise.resolve();
+let pendingSaves = 0;
+let saveFailed = false;
+let storageBroken = false;
+let metaTimer = null;
+
+function openStore() {
+  if (!storePromise) {
+    storePromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open("plottwist", 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore("project");
+        request.result.createObjectStore("attempts", { keyPath: "id" });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+  return storePromise;
+}
+
+async function storeTransaction(mode, work) {
+  const database = await openStore();
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(["project", "attempts"], mode);
+    let result;
+    transaction.oncomplete = () => resolve(result);
+    transaction.onerror = transaction.onabort = () => reject(transaction.error || new Error("Browser storage failed"));
+    try {
+      result = work(transaction.objectStore("project"), transaction.objectStore("attempts"));
+    } catch (error) {
+      reject(error);
+      transaction.abort();
+    }
+  });
+}
+
+function refreshSaveStatus() {
+  let kind = "saved";
+  let text = "Saved locally";
+  let title = "This project and your wallet are stored in this browser and reopen after a refresh.";
+  if (pendingSaves) {
+    kind = "saving";
+    text = "Saving…";
+    title = "Storing your project in this browser.";
+  } else if (storageBroken) {
+    kind = "error";
+    text = "Autosave unavailable";
+    title = "This browser is blocking local storage, so a refresh will lose the project.";
+  } else if (!state.file) {
+    kind = "idle";
+    text = "Autosave on";
+    title = "Your project will be stored in this browser once you open a video.";
+  } else if (saveFailed) {
+    kind = "error";
+    text = "Not saved";
+    title = "This project could not be stored in this browser (the video may be too large). A refresh will lose it.";
+  }
+  saveStatus.dataset.state = kind;
+  saveStatus.title = title;
+  $("#saveStatusText").textContent = text;
+}
+
+function queueSave(work) {
+  if (storageBroken) return;
+  const epoch = state.epoch;
+  pendingSaves += 1;
+  refreshSaveStatus();
+  saveChain = saveChain
+    .then(() => storeTransaction("readwrite", work))
+    .catch((error) => {
+      console.error("Autosave failed", error);
+      if (state.epoch !== epoch || saveFailed) return;
+      saveFailed = true;
+      toast("This project could not be saved in the browser — a refresh will lose it.");
+    })
+    .then(() => {
+      pendingSaves -= 1;
+      refreshSaveStatus();
+    });
+}
+
+function canSave() {
+  return Boolean(state.file) && !state.restoring;
+}
+
+function saveMeta() {
+  clearTimeout(metaTimer);
+  if (!canSave()) return;
+  const meta = {
+    insertionTime: state.insertionTime,
+    referenceFrame: state.referenceFrame,
+    prompt: promptInput.value,
+    seconds: durationSelect.value,
+    quality: qualitySelect.value,
+    currentAttemptId: state.currentAttemptId,
+    selectedAttemptId: state.selectedAttemptId,
+  };
+  queueSave((project) => project.put(meta, "meta"));
+}
+
+function scheduleMetaSave() {
+  clearTimeout(metaTimer);
+  metaTimer = setTimeout(saveMeta, 400);
+}
+
+function saveAttempt(attempt) {
+  if (!canSave()) return;
+  const { url, ...record } = attempt;
+  queueSave((_project, attempts) => attempts.put(record));
+}
+
+function clearSavedProject() {
+  clearTimeout(metaTimer);
+  queueSave((project, attempts) => {
+    project.clear();
+    attempts.clear();
+  });
+}
+
+async function readSavedProject() {
+  const requests = await storeTransaction("readonly", (project, attempts) => ({
+    source: project.get("source"),
+    meta: project.get("meta"),
+    attempts: attempts.getAll(),
+  }));
+  return { source: requests.source.result, meta: requests.meta.result, attempts: requests.attempts.result };
+}
 
 const surprisePrompts = [
   "The hero lowers their weapon, steps closer, and gives the villain an unexpectedly tender kiss as the camera slowly pushes in.",
@@ -75,6 +227,11 @@ function updatePrice() {
 
 function updateWalletUI() {
   state.balance = Math.round(state.balance * 100) / 100;
+  try {
+    localStorage.setItem(WALLET_KEY, String(state.balance));
+  } catch {
+    // Storage is blocked; the wallet simply will not survive a refresh.
+  }
   $("#walletBalance").textContent = money(state.balance);
   $("#modalWalletBalance").textContent = money(state.balance);
   const enough = state.balance + 0.001 >= priceParts().total;
@@ -103,12 +260,59 @@ function openPayment(action = "generate") {
   openModal("paymentModal");
 }
 
+const stepTitles = {
+  1: "Choose or replace the source video",
+  2: "Go to the timeline",
+  3: "Go to the scene prompt",
+  4: "Export the chosen attempt",
+};
+
+function stepBlocker(number) {
+  if (number >= 2 && !state.file) return "Upload a video first.";
+  if (number >= 3 && !state.referenceFrame) return "Place the scene on the timeline first.";
+  if (number >= 4 && !state.selected) return "Generate a scene and choose an attempt first.";
+  return "";
+}
+
 function setStep(number) {
   document.querySelectorAll(".step").forEach((step) => {
     const value = Number(step.dataset.step);
+    const blocker = stepBlocker(value);
     step.classList.toggle("active", value === number);
     step.classList.toggle("complete", value < number);
+    step.setAttribute("aria-disabled", blocker ? "true" : "false");
+    step.title = blocker || stepTitles[value];
   });
+}
+
+function spotlight(element) {
+  element.classList.remove("spotlight");
+  void element.offsetWidth;
+  element.classList.add("spotlight");
+  element.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  clearTimeout(element.spotlightTimer);
+  element.spotlightTimer = setTimeout(() => element.classList.remove("spotlight"), 1400);
+}
+
+function goToStep(number) {
+  const blocker = stepBlocker(number);
+  if (blocker) {
+    toast(blocker);
+    return;
+  }
+  if (number === 1) {
+    fileInput.click();
+  } else if (number === 2) {
+    generatedVideo.pause();
+    $("#generatedPreview").classList.remove("visible");
+    spotlight($(".timeline-card"));
+    $("#markButton").focus({ preventScroll: true });
+  } else if (number === 3) {
+    spotlight($(".scene-panel"));
+    promptInput.focus({ preventScroll: true });
+  } else {
+    exportProofCut();
+  }
 }
 
 function toast(message) {
@@ -136,11 +340,34 @@ function revokeProjectUrls() {
   new Set(state.attempts.map((attempt) => attempt.url)).forEach((url) => URL.revokeObjectURL(url));
 }
 
-function resetProject() {
+// Abandons an in-flight generation and gives the money back. Returns the refund.
+function cancelGeneration() {
+  const token = state.generationToken;
+  if (!token) return 0;
+  state.generationToken = null;
+  state.generating = false;
+  generateButton.classList.remove("loading");
+  state.balance = Math.round((state.balance + token.cost) * 100) / 100;
+  updateWalletUI();
+  return token.cost;
+}
+
+function resetProject({ keepSaved = false } = {}) {
   sourceVideo.pause();
   generatedVideo.pause();
+  const refund = cancelGeneration();
   revokeProjectUrls();
-  Object.assign(state, { file: null, sourceUrl: null, duration: 0, width: 0, height: 0, insertionTime: null, referenceFrame: null, attempts: [], currentAttemptId: null, selectedAttemptId: null, generatedUrl: null, generatedBlob: null, proofBlob: null, selected: false, generating: false, paymentAction: "generate" });
+  state.epoch += 1;
+  saveFailed = false;
+  shownFrameTime = null;
+  stepTarget = null;
+  Object.assign(state, { file: null, sourceUrl: null, duration: 0, width: 0, height: 0, fps: 30, fpsDetected: false, insertionTime: null, referenceFrame: null, attempts: [], currentAttemptId: null, selectedAttemptId: null, generatedUrl: null, generatedBlob: null, proofBlob: null, selected: false, generating: false, generationToken: null, exportToken: null, paymentAction: "generate", restoring: false });
+  if (keepSaved) refreshSaveStatus();
+  else clearSavedProject();
+  closeModal("exportModal");
+  $("#fpsLabel").textContent = "— fps";
+  $("#fpsLabel").title = "";
+  if (refund) toast(`Unfinished attempt cancelled — ${money(refund)} refunded`);
   sourceVideo.removeAttribute("src");
   generatedVideo.removeAttribute("src");
   sourceVideo.load();
@@ -182,12 +409,13 @@ function resetProject() {
   setStep(1);
 }
 
-async function loadVideo(file) {
+function loadVideo(file, { restoring = false } = {}) {
   if (!file || !file.type.startsWith("video/")) {
     toast("Please choose a video file.");
     return;
   }
-  resetProject();
+  resetProject({ keepSaved: restoring });
+  state.restoring = restoring;
   state.file = file;
   state.sourceUrl = URL.createObjectURL(file);
   sourceVideo.src = state.sourceUrl;
@@ -202,6 +430,74 @@ async function loadVideo(file) {
   $("#markButton").disabled = false;
   $("#timelineHint").textContent = "Scrub the timeline, then mark the exact insertion frame.";
   setStep(2);
+  if (!restoring) {
+    queueSave((project) => project.put(file, "source"));
+    saveMeta();
+  }
+}
+
+async function restoreProject() {
+  let saved;
+  try {
+    saved = await readSavedProject();
+  } catch (error) {
+    console.error("Autosave unavailable", error);
+    storageBroken = true;
+    refreshSaveStatus();
+    return;
+  }
+  if (state.file) return;
+  if (!(saved.source instanceof Blob)) {
+    if (saved.meta || saved.attempts.length) clearSavedProject();
+    return;
+  }
+  loadVideo(saved.source, { restoring: true });
+  const epoch = state.epoch;
+  const stale = () => state.epoch !== epoch;
+  try {
+    await waitForVideoReady(sourceVideo);
+    if (stale()) return;
+    const meta = saved.meta || {};
+    if (Number.isFinite(meta.insertionTime) && meta.referenceFrame) {
+      await seekVideo(sourceVideo, meta.insertionTime);
+      if (stale()) return;
+      promptInput.value = meta.prompt || "";
+      $("#charCount").textContent = promptInput.value.length;
+      if ([...durationSelect.options].some((option) => option.value === meta.seconds)) durationSelect.value = meta.seconds;
+      if ([...qualitySelect.options].some((option) => option.value === meta.quality)) qualitySelect.value = meta.quality;
+      updatePrice();
+      applyReference(meta.insertionTime, meta.referenceFrame);
+      state.attempts = saved.attempts
+        .sort((a, b) => a.number - b.number)
+        .map((attempt) => ({ ...attempt, url: URL.createObjectURL(attempt.blob) }));
+      if (state.attempts.length) {
+        const exists = (id) => state.attempts.some((attempt) => attempt.id === id);
+        if (exists(meta.selectedAttemptId)) {
+          state.selectedAttemptId = meta.selectedAttemptId;
+          state.selected = true;
+        }
+        selectAttempt(exists(meta.currentAttemptId) ? meta.currentAttemptId : state.attempts.at(-1).id);
+        generateButton.style.display = "none";
+        if (state.selected) {
+          $("#generatedPreview").classList.remove("visible");
+          ensureFinishBar();
+          setStep(4);
+        }
+      }
+    }
+    toast("Welcome back — your project was reopened");
+  } catch (error) {
+    console.error("Could not reopen the saved project", error);
+    if (!stale()) {
+      resetProject();
+      toast("Your saved project could not be reopened.");
+    }
+  } finally {
+    if (!stale()) {
+      state.restoring = false;
+      refreshSaveStatus();
+    }
+  }
 }
 
 sourceVideo.addEventListener("loadedmetadata", () => {
@@ -210,9 +506,8 @@ sourceVideo.addEventListener("loadedmetadata", () => {
   state.height = sourceVideo.videoHeight;
   $("#totalTime").textContent = formatTime(state.duration);
   $("#videoMeta").textContent = `${state.width}×${state.height} · ${formatTime(state.duration, false)}`;
-  createFilmstrip().catch(() => {
-    $("#filmstrip").innerHTML = Array(8).fill('<div class="filmstrip-placeholder"></div>').join("");
-  });
+  watchShownFrame();
+  analyseSource();
 });
 
 sourceVideo.addEventListener("timeupdate", updatePlayhead);
@@ -228,9 +523,99 @@ function updatePlayhead() {
 
 function seekTo(time) {
   if (!state.file) return;
+  stepTarget = null;
   sourceVideo.currentTime = Math.min(state.duration, Math.max(0, time));
   $("#generatedPreview").classList.remove("visible");
   generatedVideo.pause();
+}
+
+// --- Frame-accurate stepping ------------------------------------------------
+// shownFrameTime is the timestamp of the frame that is actually on screen, as
+// reported by the browser. Stepping aims at the middle of the neighbouring
+// frame, so it moves exactly one frame at the video's real frame rate.
+let shownFrameTime = null;
+let stepTarget = null;
+let frameWatch = null;
+
+function watchShownFrame() {
+  if (!sourceVideo.requestVideoFrameCallback) return;
+  if (frameWatch !== null) sourceVideo.cancelVideoFrameCallback(frameWatch);
+  const onFrame = (_now, metadata) => {
+    shownFrameTime = metadata.mediaTime;
+    frameWatch = sourceVideo.requestVideoFrameCallback(onFrame);
+  };
+  frameWatch = sourceVideo.requestVideoFrameCallback(onFrame);
+}
+
+function stepFrame(direction) {
+  if (!state.file) return;
+  sourceVideo.pause();
+  const frame = 1 / state.fps;
+  let center;
+  if (sourceVideo.seeking && stepTarget !== null) {
+    center = stepTarget;
+  } else if (shownFrameTime !== null && Math.abs(shownFrameTime - sourceVideo.currentTime) < frame * 1.5) {
+    center = shownFrameTime + frame / 2;
+  } else {
+    center = (Math.floor(sourceVideo.currentTime * state.fps + 1e-4) + 0.5) * frame;
+  }
+  const target = Math.min(state.duration, Math.max(0, center + direction * frame));
+  seekTo(target);
+  stepTarget = target;
+}
+
+const COMMON_FRAME_RATES = [12, 15, 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 90, 100, 119.88, 120];
+
+function snapFrameRate(raw) {
+  const nearest = COMMON_FRAME_RATES.reduce((best, rate) => (Math.abs(rate - raw) < Math.abs(best - raw) ? rate : best));
+  return Math.abs(nearest - raw) / nearest < 0.02 ? nearest : Math.round(raw * 100) / 100;
+}
+
+// Plays a hidden copy briefly and measures the gaps between presented frames.
+function detectFrameRate(video) {
+  if (!video.requestVideoFrameCallback) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const times = [];
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      video.pause();
+      const gaps = [];
+      for (let index = 1; index < times.length; index += 1) {
+        const gap = times[index] - times[index - 1];
+        if (gap > 0.0005) gaps.push(gap);
+      }
+      if (gaps.length < 6) {
+        resolve(null);
+        return;
+      }
+      const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)];
+      // Count how many frames each gap really spans, so dropped frames and
+      // coarse container timestamps do not skew the result.
+      const frames = gaps.reduce((sum, gap) => sum + Math.max(1, Math.round(gap / median)), 0);
+      const span = gaps.reduce((sum, gap) => sum + gap, 0);
+      resolve(snapFrameRate(frames / span));
+    };
+    const timer = setTimeout(finish, 3000);
+    const onFrame = (_now, metadata) => {
+      if (finished) return;
+      times.push(metadata.mediaTime);
+      if (times.length >= 31) finish();
+      else video.requestVideoFrameCallback(onFrame);
+    };
+    video.addEventListener("ended", finish, { once: true });
+    video.requestVideoFrameCallback(onFrame);
+    video.play().catch(finish);
+  });
+}
+
+function setFrameRate(rate) {
+  state.fps = rate || 30;
+  state.fpsDetected = Boolean(rate);
+  $("#fpsLabel").textContent = rate ? `${rate} fps` : "30 fps (assumed)";
+  $("#fpsLabel").title = rate ? "Measured from this video" : "The frame rate could not be measured, so stepping assumes 30 fps.";
 }
 
 function seekVideo(video, time) {
@@ -249,32 +634,51 @@ function seekVideo(video, time) {
   });
 }
 
-async function createFilmstrip() {
+// Measures the frame rate and builds the filmstrip from one hidden copy of the
+// source. Everything is dropped if the project changes while it is working.
+async function analyseSource() {
+  const url = state.sourceUrl;
+  const stale = () => state.sourceUrl !== url;
   const preview = document.createElement("video");
-  preview.src = state.sourceUrl;
+  preview.src = url;
   preview.muted = true;
+  preview.playsInline = true;
   preview.preload = "auto";
-  await new Promise((resolve, reject) => {
-    preview.addEventListener("loadedmetadata", resolve, { once: true });
-    preview.addEventListener("error", reject, { once: true });
-  });
-  const canvas = document.createElement("canvas");
-  canvas.width = 180;
-  canvas.height = 104;
-  const context = canvas.getContext("2d");
-  const images = [];
-  for (let index = 0; index < 8; index += 1) {
-    await seekVideo(preview, preview.duration * ((index + 0.5) / 8));
-    context.drawImage(preview, 0, 0, canvas.width, canvas.height);
-    images.push(`<img alt="Timeline frame ${index + 1}" src="${canvas.toDataURL("image/jpeg", .68)}">`);
+  try {
+    await new Promise((resolve, reject) => {
+      preview.addEventListener("loadedmetadata", resolve, { once: true });
+      preview.addEventListener("error", reject, { once: true });
+    });
+    const rate = await detectFrameRate(preview);
+    if (stale()) return;
+    setFrameRate(rate);
+    const canvas = document.createElement("canvas");
+    canvas.width = 180;
+    canvas.height = 104;
+    const context = canvas.getContext("2d");
+    const images = [];
+    for (let index = 0; index < 8; index += 1) {
+      await seekVideo(preview, preview.duration * ((index + 0.5) / 8));
+      if (stale()) return;
+      context.drawImage(preview, 0, 0, canvas.width, canvas.height);
+      images.push(`<img alt="Timeline frame ${index + 1}" src="${canvas.toDataURL("image/jpeg", .68)}">`);
+    }
+    $("#filmstrip").innerHTML = images.join("");
+  } catch {
+    if (stale()) return;
+    if (!state.fpsDetected) setFrameRate(null);
+    $("#filmstrip").innerHTML = Array(8).fill('<div class="filmstrip-placeholder"></div>').join("");
+  } finally {
+    preview.removeAttribute("src");
+    preview.load();
   }
-  $("#filmstrip").innerHTML = images.join("");
-  preview.removeAttribute("src");
 }
 
 function clearAttempts() {
   generatedVideo.pause();
   new Set(state.attempts.map((attempt) => attempt.url)).forEach((url) => URL.revokeObjectURL(url));
+  state.exportToken = null;
+  if (canSave()) queueSave((_project, attempts) => attempts.clear());
   state.attempts = [];
   state.currentAttemptId = null;
   state.selectedAttemptId = null;
@@ -300,9 +704,17 @@ function captureReferenceFrame() {
   canvas.width = Math.max(1, Math.round(sourceVideo.videoWidth * scale));
   canvas.height = Math.max(1, Math.round(sourceVideo.videoHeight * scale));
   canvas.getContext("2d").drawImage(sourceVideo, 0, 0, canvas.width, canvas.height);
+  const refund = cancelGeneration();
   if (state.attempts.length) clearAttempts();
-  state.insertionTime = sourceVideo.currentTime;
-  state.referenceFrame = canvas.toDataURL("image/jpeg", .9);
+  applyReference(sourceVideo.currentTime, canvas.toDataURL("image/jpeg", .9));
+  saveMeta();
+  promptInput.focus();
+  toast(refund ? `Reference frame captured — unfinished attempt refunded (${money(refund)})` : "Reference frame captured");
+}
+
+function applyReference(time, frame) {
+  state.insertionTime = time;
+  state.referenceFrame = frame;
   state.selected = false;
   const position = state.duration ? (state.insertionTime / state.duration) * 100 : 0;
   insertMarker.style.left = `${position}%`;
@@ -319,8 +731,6 @@ function captureReferenceFrame() {
   $("#markButton").innerHTML = '<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v6h-6"/></svg> Reselect frame';
   setStep(3);
   validateGenerate();
-  promptInput.focus();
-  toast("Reference frame captured");
 }
 
 function validateGenerate() {
@@ -403,6 +813,11 @@ async function beginGeneration() {
   }
   state.balance = Math.round((state.balance - cost) * 100) / 100;
   updateWalletUI();
+  // The token ties this run to the current project and reference frame. If
+  // either changes, cancelGeneration() refunds it and the result is dropped.
+  const token = { cost };
+  const cancelled = () => state.generationToken !== token;
+  state.generationToken = token;
   state.generating = true;
   validateGenerate();
   generateButton.classList.add("loading");
@@ -413,13 +828,17 @@ async function beginGeneration() {
 
   try {
     const blobPromise = createGeneratedClip(state.referenceFrame, generationPrompt, seconds, generationQuality);
+    blobPromise.catch(() => {});
     const loadingLabel = generateButton.querySelector(".button-loading");
     loadingLabel.innerHTML = "<i></i> Matching the reference frame…";
     await sleep(Math.min(1400, seconds * 250));
+    if (cancelled()) return;
     loadingLabel.innerHTML = "<i></i> Directing the new action…";
     await sleep(Math.min(1400, seconds * 250));
+    if (cancelled()) return;
     loadingLabel.innerHTML = "<i></i> Finishing the scene…";
     const blob = await blobPromise;
+    if (cancelled()) return;
     const attempt = {
       id: crypto.randomUUID?.() || `${Date.now()}-${state.attempts.length}`,
       number: state.attempts.length + 1,
@@ -432,18 +851,23 @@ async function beginGeneration() {
       createdAt: new Date().toISOString(),
     };
     state.attempts.push(attempt);
+    saveAttempt(attempt);
     selectAttempt(attempt.id, true);
     generateButton.style.display = "none";
     toast(`Attempt ${attempt.number} is ready — ${money(cost)} charged`);
   } catch (error) {
     console.error(error);
+    if (cancelled()) return;
     state.balance = Math.round((state.balance + cost) * 100) / 100;
     updateWalletUI();
     toast(error.message || "Could not render the preview.");
   } finally {
-    state.generating = false;
-    generateButton.classList.remove("loading");
-    validateGenerate();
+    if (!cancelled()) {
+      state.generationToken = null;
+      state.generating = false;
+      generateButton.classList.remove("loading");
+      validateGenerate();
+    }
   }
 }
 
@@ -490,6 +914,7 @@ function selectAttempt(id, autoplay = false) {
   $("#generatedPreview").classList.add("visible");
   if (autoplay) generatedVideo.play().catch(() => {});
   renderAttemptLibrary();
+  saveMeta();
 }
 
 function ensureFinishBar() {
@@ -508,6 +933,7 @@ function chooseScene() {
   renderAttemptLibrary();
   ensureFinishBar();
   setStep(4);
+  saveMeta();
   const attempt = state.attempts.find((item) => item.id === state.selectedAttemptId);
   toast(`Attempt ${attempt.number} selected for export`);
 }
@@ -580,18 +1006,28 @@ async function renderProofBlob(onProgress) {
 }
 
 async function exportProofCut() {
+  // A newer export, a new project or a new reference frame supersedes this one.
+  const token = {};
+  const superseded = () => state.exportToken !== token;
+  state.exportToken = token;
   openModal("exportModal");
   $("#exportActions").classList.remove("visible");
+  $("#downloadProofButton").disabled = false;
   $("#exportTitle").textContent = "Rendering your proof-cut…";
   $("#exportCopy").textContent = "This takes about the length of the short preview because your browser is composing real video frames.";
   $("#exportProgress").querySelector("i").style.width = "2%";
   try {
-    state.proofBlob = await renderProofBlob((value) => $("#exportProgress").querySelector("i").style.width = `${value}%`);
+    const blob = await renderProofBlob((value) => {
+      if (!superseded()) $("#exportProgress").querySelector("i").style.width = `${value}%`;
+    });
+    if (superseded()) return;
+    state.proofBlob = blob;
     $("#exportTitle").textContent = "Your plot twist is ready.";
     $("#exportCopy").textContent = "Download the silent proof-cut to share the concept, or save the edit plan for the production renderer.";
     $("#exportActions").classList.add("visible");
   } catch (error) {
     console.error(error);
+    if (superseded()) return;
     $("#exportTitle").textContent = "The edit plan is ready.";
     $("#exportCopy").textContent = "This browser could not compose WebM video, but you can still download the complete edit plan.";
     $("#downloadProofButton").disabled = true;
@@ -642,8 +1078,9 @@ window.addEventListener("drop", (event) => {
 $("#playButton").addEventListener("click", () => sourceVideo.paused ? sourceVideo.play() : sourceVideo.pause());
 $("#backButton").addEventListener("click", () => seekTo(sourceVideo.currentTime - 5));
 $("#forwardButton").addEventListener("click", () => seekTo(sourceVideo.currentTime + 5));
-$("#previousFrame").addEventListener("click", () => { sourceVideo.pause(); seekTo(sourceVideo.currentTime - 1 / 30); });
-$("#nextFrame").addEventListener("click", () => { sourceVideo.pause(); seekTo(sourceVideo.currentTime + 1 / 30); });
+$("#previousFrame").addEventListener("click", () => stepFrame(-1));
+$("#nextFrame").addEventListener("click", () => stepFrame(1));
+document.querySelectorAll(".step").forEach((step) => step.addEventListener("click", () => goToStep(Number(step.dataset.step))));
 $("#muteButton").addEventListener("click", () => { sourceVideo.muted = !sourceVideo.muted; toast(sourceVideo.muted ? "Audio muted" : "Audio on"); });
 $("#fullscreenButton").addEventListener("click", () => videoStage.requestFullscreen?.());
 timeline.addEventListener("pointerdown", (event) => {
@@ -652,12 +1089,12 @@ timeline.addEventListener("pointerdown", (event) => {
 });
 $("#markButton").addEventListener("click", captureReferenceFrame);
 
-promptInput.addEventListener("input", () => { $("#charCount").textContent = promptInput.value.length; validateGenerate(); });
+promptInput.addEventListener("input", () => { $("#charCount").textContent = promptInput.value.length; validateGenerate(); scheduleMetaSave(); });
 $("#surpriseButton").addEventListener("click", () => {
   promptInput.value = surprisePrompts[Math.floor(Math.random() * surprisePrompts.length)];
   promptInput.dispatchEvent(new Event("input"));
 });
-[durationSelect, qualitySelect].forEach((control) => control.addEventListener("change", updatePrice));
+[durationSelect, qualitySelect].forEach((control) => control.addEventListener("change", () => { updatePrice(); saveMeta(); }));
 
 generateButton.addEventListener("click", () => {
   if (state.balance + 0.001 < priceParts().total) openPayment("generate");
@@ -702,14 +1139,35 @@ $("#closePreview").addEventListener("click", () => { generatedVideo.pause(); $("
 document.querySelectorAll("[data-close]").forEach((button) => button.addEventListener("click", () => closeModal(button.dataset.close)));
 document.querySelectorAll(".modal-backdrop").forEach((backdrop) => backdrop.addEventListener("pointerdown", (event) => { if (event.target === backdrop) closeModal(backdrop.id); }));
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") document.querySelectorAll(".modal-backdrop.visible").forEach((modal) => closeModal(modal.id));
-  if (event.code === "Space" && state.file && document.activeElement !== promptInput) { event.preventDefault(); sourceVideo.paused ? sourceVideo.play() : sourceVideo.pause(); }
-  if (event.key === "ArrowLeft" && state.file && document.activeElement !== promptInput) { event.preventDefault(); sourceVideo.pause(); seekTo(sourceVideo.currentTime - (event.shiftKey ? 1 : 1 / 30)); }
-  if (event.key === "ArrowRight" && state.file && document.activeElement !== promptInput) { event.preventDefault(); sourceVideo.pause(); seekTo(sourceVideo.currentTime + (event.shiftKey ? 1 : 1 / 30)); }
+  if (event.key === "Escape") {
+    document.querySelectorAll(".modal-backdrop.visible").forEach((modal) => closeModal(modal.id));
+    return;
+  }
+  // Player shortcuts must never steal keys from a field, a dropdown, a focused
+  // button or an open dialog.
+  if (!state.file || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (document.querySelector(".modal-backdrop.visible")) return;
+  const target = event.target instanceof Element ? event.target : null;
+  const field = target?.closest("input, textarea, select, [contenteditable]");
+  const control = field || target?.closest("button, a[href], summary");
+  if (event.code === "Space" && !control) {
+    event.preventDefault();
+    if (!event.repeat) sourceVideo.paused ? sourceVideo.play() : sourceVideo.pause();
+  } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !field) {
+    event.preventDefault();
+    const direction = event.key === "ArrowLeft" ? -1 : 1;
+    if (event.shiftKey) {
+      sourceVideo.pause();
+      seekTo(sourceVideo.currentTime + direction);
+    } else {
+      stepFrame(direction);
+    }
+  }
 });
 
 $("#downloadProofButton").addEventListener("click", () => state.proofBlob && downloadBlob(state.proofBlob, `${state.file.name.replace(/\.[^.]+$/, "")}-proof-cut.webm`));
 $("#downloadProjectButton").addEventListener("click", downloadProject);
 
 updatePrice();
-resetProject();
+resetProject({ keepSaved: true });
+restoreProject();

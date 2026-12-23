@@ -12,8 +12,11 @@ Then open `http://localhost:4173` in Chrome or Edge. No packages or API keys are
 
 ## What is real in this prototype
 
-- Local video upload, playback, timeline scrubbing, filmstrip generation, frame stepping, and exact insertion time.
-- In-project video replacement when the wrong source file is selected.
+- Local video upload, playback, timeline scrubbing, filmstrip generation, and exact insertion time.
+- Frame stepping at the video's measured frame rate (24, 25, 30, 60 fps and so on), one real frame per click or arrow key.
+- Autosave in the browser: the video, placement, prompt, attempts and wallet reopen after a refresh. The header indicator says "Not saved" if the browser cannot store the video (for example, a very large file). "New project" clears the saved copy but keeps the wallet.
+- In-project video replacement when the wrong source file is selected. Replacing the video, starting a new project or reselecting the frame while a scene is generating cancels that attempt and refunds it.
+- Clickable progress steps that jump to the upload, the timeline, the prompt or the export.
 - Reference-frame capture at the video's native aspect ratio.
 - Dynamic price estimate based on clip length and quality.
 - A prepaid wallet journey with a one-attempt minimum top-up (explicitly a demo; it never charges money). Every generation checks and deducts its price before starting; failed jobs are refunded to the wallet.

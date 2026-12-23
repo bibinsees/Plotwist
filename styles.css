@@ -30,6 +30,12 @@ button:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2p
 .top-actions { display: flex; align-items: center; gap: 15px; }
 .autosave { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 7px; }
 .autosave span { width: 6px; height: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+.autosave b { font-weight: 400; }
+.autosave[data-state="idle"] span, .autosave[data-state="saving"] span { background: var(--muted); box-shadow: none; }
+.autosave[data-state="saving"] span { animation: savePulse .9s ease-in-out infinite alternate; }
+.autosave[data-state="error"] { color: var(--orange); }
+.autosave[data-state="error"] span { background: var(--orange); box-shadow: 0 0 10px var(--orange); }
+@keyframes savePulse { from { opacity: .3; } }
 .avatar { border: 1px solid #3a3c45; background: #25262c; width: 34px; height: 34px; border-radius: 50%; font-size: 11px; font-weight: 700; cursor: pointer; }
 
 main { width: min(1480px, calc(100% - 48px)); margin: 0 auto 100px; }
@@ -43,6 +49,12 @@ main { width: min(1480px, calc(100% - 48px)); margin: 0 auto 100px; }
 .step.complete span { font-size: 0; background: rgba(81,215,155,.12); border-color: rgba(81,215,155,.5); }
 .step.complete span::after { content: "✓"; font-size: 10px; }
 .steps > i { flex: 1; max-width: 52px; height: 1px; background: #292a31; margin: 0 3px; }
+.step { cursor: pointer; border-radius: 8px; }
+.step[aria-disabled="true"] { cursor: not-allowed; }
+.step:not([aria-disabled="true"]):hover { color: var(--text); }
+.step:focus-visible { outline: 2px solid var(--purple-2); outline-offset: 2px; }
+.spotlight { animation: spotlight 1.4s ease-out; }
+@keyframes spotlight { 0%, 55% { box-shadow: 0 0 0 2px var(--purple-2); } 100% { box-shadow: 0 0 0 2px transparent; } }
 
 .workspace { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 18px; align-items: start; }
 .editor-column { min-width: 0; display: grid; gap: 16px; }
